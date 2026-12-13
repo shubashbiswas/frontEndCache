@@ -16,10 +16,12 @@ use APP\core\Application;
 use APP\core\Request;
 use APP\facades\Repo;
 use APP\issue\Issue;
+use APP\journal\Journal;
 use APP\notification\Notification;
 use APP\notification\NotificationManager;
 use APP\observers\events\UsageEvent;
 use APP\plugins\generic\frontEndCache\classes\SettingsForm;
+use APP\publication\Publication;
 use APP\section\Section;
 use APP\submission\Submission;
 use APP\template\TemplateManager;
@@ -38,19 +40,37 @@ use PKP\file\FileManager;
 use PKP\linkAction\LinkAction;
 use PKP\linkAction\request\AjaxModal;
 use PKP\linkAction\request\RemoteActionConfirmationModal;
+use PKP\navigationMenu\NavigationMenu;
+use PKP\navigationMenu\NavigationMenuItem;
 use PKP\navigationMenu\NavigationMenuItemDAO;
 use PKP\plugins\GenericPlugin;
 use PKP\plugins\Hook;
+use PKP\plugins\PluginRegistry;
+use PKP\security\Role;
 use PKP\security\Validation;
+use PKP\submission\PKPSubmission;
 use SplFileObject;
 use Throwable;
 
 class FrontEndCachePlugin extends GenericPlugin
 {
     /** A value to invalidate the cache if its structure gets changed in the future */
-    private const STRUCTURE_VERSION = 2;
+    private const STRUCTURE_VERSION = 3;
     private const COUNTER_DUPLICATED_CLICK_THRESHOLD = 10;
     private const GZIP_HEADER = "\x1f\x8b";
+    private const MENU_SLOT_START_PREFIX = '<!--fec:menu:';
+    private const MENU_SLOT_END_PREFIX = '<!--/fec:menu:';
+    private const MENU_SLOT_TAG_SUFFIX = '-->';
+    /** Navigation menu item types whose output varies by authenticated user */
+    private const USER_DEPENDENT_MENU_TYPES = [
+        NavigationMenuItem::NMI_TYPE_USER_LOGIN,
+        NavigationMenuItem::NMI_TYPE_USER_REGISTER,
+        NavigationMenuItem::NMI_TYPE_USER_LOGOUT,
+        NavigationMenuItem::NMI_TYPE_USER_PROFILE,
+        NavigationMenuItem::NMI_TYPE_USER_DASHBOARD,
+        NavigationMenuItem::NMI_TYPE_ADMINISTRATION,
+        'NMI_TYPE_MY_SUBSCRIPTIONS',
+    ];
     /** Query parameters ignored for cacheability and cache key generation */
     private const TRACKING_PARAMS = [
         'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
@@ -73,6 +93,8 @@ class FrontEndCachePlugin extends GenericPlugin
     private bool $cacheCss = true;
     /** Whether to automatically cache Navigation Menu & Static Pages custom pages */
     private bool $cacheCustomPages = true;
+    /** Whether to serve and populate cache for logged-in users using personalized user slots */
+    private bool $cacheLoggedInUsers = true;
     /** Time to live of the cache in seconds */
     private int $timeToLiveInSeconds = 3600;
     /** @var string[] List of cacheable pages */
@@ -117,6 +139,8 @@ class FrontEndCachePlugin extends GenericPlugin
         $this->cacheCss = (bool) $this->getSetting($this->getCurrentContextId(), 'cacheCss');
         $cacheCustomPagesSetting = $this->getSetting($this->getCurrentContextId(), 'cacheCustomPages');
         $this->cacheCustomPages = $cacheCustomPagesSetting === null ? true : (bool) $cacheCustomPagesSetting;
+        $cacheLoggedInUsersSetting = $this->getSetting($this->getCurrentContextId(), 'cacheLoggedInUsers');
+        $this->cacheLoggedInUsers = $cacheLoggedInUsersSetting === null ? true : (bool) $cacheLoggedInUsersSetting;
         $this->timeToLiveInSeconds = (int) $this->getSetting($this->getCurrentContextId(), 'timeToLiveInSeconds');
         $this->cacheablePages = (array) json_decode($this->getSetting($this->getCurrentContextId(), 'cacheablePages')) ?: [];
         $this->nonCacheableOperations = (array) json_decode($this->getSetting($this->getCurrentContextId(), 'nonCacheableOperations')) ?: [];
@@ -259,8 +283,13 @@ class FrontEndCachePlugin extends GenericPlugin
             defined('SESSION_DISABLE_INIT')
             || !Config::getVar('general', 'installed')
             || !empty($_POST)
-            || Validation::isLoggedIn()
+            || !in_array($_SERVER['REQUEST_METHOD'] ?? 'GET', ['GET', 'HEAD'], true)
         ) {
+            return false;
+        }
+
+        $isLoggedIn = Validation::isLoggedIn();
+        if ($isLoggedIn && !$this->cacheLoggedInUsers) {
             return false;
         }
 
@@ -287,6 +316,12 @@ class FrontEndCachePlugin extends GenericPlugin
             return false;
         }
 
+        $context = $request->getContext();
+        // Disabled or login-restricted contexts must never share public cache
+        if ($context && (!$context->getEnabled() || $context->getData('restrictSiteAccess'))) {
+            return false;
+        }
+
         $page = $request->getRequestedPage() ?: 'index';
         $operation = $request->getRequestedOp();
 
@@ -297,6 +332,30 @@ class FrontEndCachePlugin extends GenericPlugin
         // Skip caching binary files/downloads
         if (in_array("{$page}/{$operation}", $this->nonCacheableOperations, true)) {
             return false;
+        }
+
+        if ($context) {
+            if (class_exists(Journal::class)) {
+                $publishingMode = (int) $context->getData('publishingMode');
+                if ($publishingMode === Journal::PUBLISHING_MODE_NONE && in_array($page, ['article', 'issue'], true)) {
+                    return false;
+                }
+                // Subscription journals render per-user access badges on issue/article/index pages
+                if ($isLoggedIn && $publishingMode === Journal::PUBLISHING_MODE_SUBSCRIPTION && in_array($page, ['article', 'issue', 'index'], true)) {
+                    return false;
+                }
+            }
+
+            // Galley views require login when restrictArticleAccess is enabled
+            if ($context->getData('restrictArticleAccess') && $operation === 'view' && in_array($page, ['article', 'issue'], true)) {
+                $args = $request->getRequestedArgs();
+                if ($page === 'issue' && count($args) >= 2) {
+                    return false;
+                }
+                if ($page === 'article' && count($args) >= 2 && !(count($args) === 3 && $args[1] === 'version')) {
+                    return false;
+                }
+            }
         }
 
         return true;
@@ -358,8 +417,34 @@ class FrontEndCachePlugin extends GenericPlugin
         }
 
         $requestPath = $request->getRequestPath() ?: ($_SERVER['PATH_INFO'] ?? 'index');
-        $id = md5($requestPath . http_build_query($userVars) . Locale::getLocale());
+        $id = md5($requestPath . http_build_query($userVars) . Locale::getLocale() . $this->getCacheKeySuffix($request));
         return $this->cacheFilename = "{$basePath}/{$id}.php";
+    }
+
+    /**
+     * Returns a cache key suffix only for pages whose body varies by authentication or role
+     */
+    private function getCacheKeySuffix(Request $request): string
+    {
+        $router = $request->getRouter();
+        if (!$router instanceof PKPPageRouter) {
+            return '';
+        }
+
+        $page = $request->getRequestedPage() ?: 'index';
+        $operation = $request->getRequestedOp();
+        if ($page !== 'about' || $operation !== 'submissions' || !Validation::isLoggedIn()) {
+            return '';
+        }
+
+        $user = $request->getUser();
+        $context = $request->getContext();
+        $isEditorial = $user && (
+            $user->hasRole([Role::ROLE_ID_SITE_ADMIN], Application::SITE_CONTEXT_ID)
+            || ($context && $user->hasRole([Role::ROLE_ID_MANAGER, Role::ROLE_ID_SUB_EDITOR], $context->getId()))
+        );
+
+        return $isEditorial ? ':submissions-editor' : ':submissions-auth';
     }
 
     /**
@@ -393,29 +478,43 @@ class FrontEndCachePlugin extends GenericPlugin
     /**
      * Validate the client cache
      *
-     * @param array{time: int, headers: string[], content: string, hash: int, counted: bool, version: int} $cache
+     * @param array{time: int, headers: string[], content: string, hash: int, etag?: string, counted: bool, version: int} $cache
      */
     private function validateClientCache(Request $request, array $cache, DateTimeInterface $cacheDate, bool $triggerStatistics = true): bool
     {
+        $isLoggedIn = Validation::isLoggedIn();
+        $isCss = $request->getRouter() instanceof PKPComponentRouter;
         if (!$this->useCacheHeader) {
+            if ($isLoggedIn && !$isCss && !headers_sent()) {
+                header('cache-control: private, no-store');
+            }
             return false;
         }
 
-        $expiry = $cacheDate->getTimestamp() + $this->timeToLiveInSeconds;
-        $timeToLiveInSeconds = max(0, $expiry - time());
-        // According to the COUNTER specs, if the same URL receives N views under 30 seconds, then it be counted as a single view
-        // In case the URL leads to an entry in the statistics, we setup the max-age to 30 seconds
-        // Then, if the user visits the same URL, it won't trigger a new request, and the user will be able to benefit from a longer cache
-        if ($cache['counted']) {
-            $timeToLiveInSeconds = min(static::COUNTER_DUPLICATED_CLICK_THRESHOLD, $timeToLiveInSeconds);
+        $etag = (string) ($cache['etag'] ?? $cache['hash']);
+        if ($isLoggedIn && !$isCss) {
+            if (!headers_sent()) {
+                header('cache-control: private, no-cache, must-revalidate');
+                header("etag: {$etag}");
+            }
+        } else {
+            $expiry = $cacheDate->getTimestamp() + $this->timeToLiveInSeconds;
+            $timeToLiveInSeconds = max(0, $expiry - time());
+            // According to the COUNTER specs, if the same URL receives N views under 30 seconds, then it be counted as a single view
+            // In case the URL leads to an entry in the statistics, we setup the max-age to 30 seconds
+            // Then, if the user visits the same URL, it won't trigger a new request, and the user will be able to benefit from a longer cache
+            if ($cache['counted']) {
+                $timeToLiveInSeconds = min(static::COUNTER_DUPLICATED_CLICK_THRESHOLD, $timeToLiveInSeconds);
+            }
+
+            if (!headers_sent()) {
+                header("cache-control: public, max-age={$timeToLiveInSeconds}, must-revalidate");
+                header("etag: {$etag}");
+            }
         }
 
-        if (!headers_sent()) {
-            header("cache-control: public, max-age={$timeToLiveInSeconds}, must-revalidate");
-            header("etag: {$cache['hash']}");
-        }
-
-        if (($_SERVER['HTTP_IF_NONE_MATCH'] ?? null) !== (string) $cache['hash']) {
+        $ifNoneMatch = trim((string) ($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''), "\"' ");
+        if ($ifNoneMatch === '' || $ifNoneMatch !== $etag) {
             return false;
         }
 
@@ -440,11 +539,30 @@ class FrontEndCachePlugin extends GenericPlugin
             return false;
         }
 
+        $isLoggedIn = Validation::isLoggedIn();
+        $needsHydration = ($isLoggedIn && !empty($cache['isHtml'])) || !empty($cache['requiresHydration']);
+        $originalMtime = filemtime($filename) ?: time();
+        $responseCache = $cache;
+
+        if ($needsHydration) {
+            $plainHtml = null;
+            $hydrated = $this->hydrateCacheForRequest($request, $cache, $isLoggedIn, $plainHtml);
+            if ($hydrated === null) {
+                return false;
+            }
+            $responseCache = $hydrated;
+
+            // Upgrade a logged-in-generated cache file on first guest hit so subsequent guests avoid decoding
+            if (!$isLoggedIn && !empty($cache['requiresHydration']) && $plainHtml !== null) {
+                $this->upgradeHydratedGuestCache($filename, $cache, $plainHtml, $originalMtime);
+            }
+        }
+
         // Server cache is valid and can be used, so we just need to trigger/emulate the statistics
-        $this->triggerStatistics($request, $cache);
+        $this->triggerStatistics($request, $responseCache);
         // Here we use the modified date of the cached file as the cache might be very old (e.g. if it was regenerated a long time ago, but still has a valid content)
-        $modifiedDate = DateTimeImmutable::createFromFormat('U', filemtime($filename));
-        echo $this->sendHeaders($request, $cache, $modifiedDate, false, true) ? '' : $cache['content'];
+        $modifiedDate = DateTimeImmutable::createFromFormat('U', (string) $originalMtime) ?: new DateTimeImmutable();
+        echo $this->sendHeaders($request, $responseCache, $modifiedDate, false, true) ? '' : $responseCache['content'];
         return true;
     }
 
@@ -454,7 +572,7 @@ class FrontEndCachePlugin extends GenericPlugin
      * @param string[] $headers
      * @return string[]
      */
-    private function filterCacheableHeaders(array $headers): array
+    private function filterCacheableHeaders(array $headers, bool $stripCacheHeaders = false): array
     {
         $excludedPrefixes = [
             'set-cookie:',
@@ -462,8 +580,11 @@ class FrontEndCachePlugin extends GenericPlugin
             'content-encoding:',
             'vary:',
             'x-frontend-cache:',
+            'connection:',
+            'keep-alive:',
+            'transfer-encoding:',
         ];
-        if ($this->useCacheHeader) {
+        if ($this->useCacheHeader || $stripCacheHeaders) {
             array_push($excludedPrefixes, 'cache-control:', 'pragma:', 'expires:', 'etag:');
         }
 
@@ -481,28 +602,34 @@ class FrontEndCachePlugin extends GenericPlugin
     /**
      * Send the headers, returns true if the client has a valid cache
      *
-     * @param ?array{time: int, headers: string[], content: string, hash: int, counted: bool, version: int} $cache
+     * @param ?array{time: int, headers: string[], content: string, hash: int, etag?: string, counted: bool, version: int} $cache
      * @param ?DateTimeInterface $cacheDate If not specified, the function will use the date when the cache was generated
      */
     private function sendHeaders(Request $request, array &$cache, ?DateTimeInterface $cacheDate = null, bool $triggerStatistics = true, bool $isCacheHit = true): bool
     {
+        $isLoggedIn = Validation::isLoggedIn();
+        $isCss = $request->getRouter() instanceof PKPComponentRouter;
         if (!headers_sent()) {
-            foreach ($this->filterCacheableHeaders($cache['headers']) as $header) {
+            foreach ($this->filterCacheableHeaders($cache['headers'], $isLoggedIn && !$isCss) as $header) {
                 header($header);
             }
-            header('Vary: Accept-Encoding');
+            if ($isLoggedIn && !$isCss) {
+                $request->getSessionGuard()->sendCookies();
+            }
+            // Include Cookie so browsers/caches do not reuse logged-out HTML after login changes OJSSID
+            header($isCss ? 'Vary: Accept-Encoding' : 'Vary: Accept-Encoding, Cookie');
             header('X-FrontEnd-Cache: ' . ($isCacheHit ? 'HIT' : 'MISS'));
         }
 
         // Sends caching headers and checks whether the client has a valid version locally
-        if ($this->validateClientCache($request, $cache, $cacheDate ?? DateTimeImmutable::createFromFormat('U', $cache['time']), $triggerStatistics)) {
+        if ($this->validateClientCache($request, $cache, $cacheDate ?? DateTimeImmutable::createFromFormat('U', (string) $cache['time']) ?: new DateTimeImmutable(), $triggerStatistics)) {
             return true;
         }
 
         // If the content is gzipped
         if (substr($cache['content'], 0, 2) === static::GZIP_HEADER) {
             // If the client doesn't accept gzip, then we've got to decode the content
-            if (!preg_match('/\bgzip\b/i', $_SERVER['HTTP_ACCEPT_ENCODING'] ?? '')) {
+            if (!$this->clientAcceptsGzip()) {
                 $cache['content'] = gzdecode($cache['content']);
             } elseif (!headers_sent()) {
                 header('content-encoding: gzip');
@@ -629,6 +756,10 @@ class FrontEndCachePlugin extends GenericPlugin
     private function cacheContent(Request $request): void
     {
         $cache = [];
+        $menuSlots = [];
+        $seenMenuObjectIds = [];
+        $isRenderingMenuSlot = false;
+
         // Capture OJS 3.5 UsageEvent payloads so cached hits can replay LogUsageEvent
         if (class_exists(UsageEvent::class)) {
             app('events')->listen(UsageEvent::class, function (UsageEvent $usageEvent) use (&$cache): void {
@@ -669,13 +800,78 @@ class FrontEndCachePlugin extends GenericPlugin
             return false;
         }, Hook::SEQUENCE_LAST);
 
-        ob_start(function (string $output) use (&$cache): string {
-            // Only cache 200-300 statuses
-            if (!in_array((int) (http_response_code() / 100), [2, 3])) {
-                return $output;
+        // Wrap user-dependent navigation menus so cached HTML can be personalized per session
+        Hook::add('TemplateManager::fetch', function (string $hookName, array $args) use (&$menuSlots, &$seenMenuObjectIds, &$isRenderingMenuSlot): bool {
+            if ($isRenderingMenuSlot) {
+                return false;
             }
 
-            if (stripos($output, '<!doctype html') !== false) {
+            /** @var TemplateManager $templateMgr */
+            $templateMgr = $args[0];
+            $template = $args[1] ?? null;
+            $cacheId = $args[2] ?? null;
+            $compileId = $args[3] ?? null;
+            $result = &$args[4];
+
+            if (!is_string($template) || str_contains($template, 'dashboardMenuItem')) {
+                return false;
+            }
+
+            $navigationMenu = $templateMgr->getTemplateVars('navigationMenu');
+            if (!$navigationMenu instanceof NavigationMenu) {
+                return false;
+            }
+
+            $objectId = spl_object_id($navigationMenu);
+            if (isset($seenMenuObjectIds[$objectId])) {
+                return false;
+            }
+            $seenMenuObjectIds[$objectId] = true;
+
+            if (!$this->isUserDependentMenu($navigationMenu)) {
+                return false;
+            }
+
+            $slotIndex = count($menuSlots);
+            $menuSlots[$slotIndex] = [
+                'area' => $navigationMenu->getAreaName(),
+                'id' => (string) ($templateMgr->getTemplateVars('id') ?? ''),
+                'ulClass' => (string) ($templateMgr->getTemplateVars('ulClass') ?? ''),
+                'liClass' => (string) ($templateMgr->getTemplateVars('liClass') ?? ''),
+                'template' => $template,
+            ];
+
+            $isRenderingMenuSlot = true;
+            try {
+                $rendered = $templateMgr->fetch($template, $cacheId, $compileId);
+            } finally {
+                $isRenderingMenuSlot = false;
+            }
+
+            $result = $this->wrapMenuSlot($slotIndex, (string) $rendered);
+            return true;
+        });
+
+        ob_start(function (string $output, int $phase) use (&$cache, &$menuSlots): string {
+            if (($phase & PHP_OUTPUT_HANDLER_CLEAN) !== 0 || ($phase & PHP_OUTPUT_HANDLER_FINAL) === 0) {
+                return $this->stripMenuSlotMarkers($output);
+            }
+            $request = Application::get()->getRequest();
+            $isLoggedIn = Validation::isLoggedIn();
+            $statusCode = (int) http_response_code();
+            $headers = headers_list();
+
+            if ($isLoggedIn) {
+                // Only cache verified 200 OK public pages when generated by a logged-in user
+                if ($statusCode !== 200 || $this->hasLocationHeader($headers) || !$this->isSafePublicResponse($request)) {
+                    return $this->stripMenuSlotMarkers($output);
+                }
+            } elseif (!in_array((int) ($statusCode / 100), [2, 3], true) || $this->hasLoginRedirect($headers)) {
+                return $this->stripMenuSlotMarkers($output);
+            }
+
+            $isHtml = $this->isHtmlOutput($output, $headers);
+            if ($isHtml && stripos($output, '<!doctype html') !== false) {
                 $output = preg_replace_callback(
                     '/<img\s+([^>]*)>/i',
                     function (array $matches) {
@@ -687,54 +883,427 @@ class FrontEndCachePlugin extends GenericPlugin
                 ) ?? $output;
             }
 
-            $cache += [
+            $responseHtml = $isLoggedIn ? $this->stripMenuSlotMarkers($output) : $output;
+            $cacheHtml = ($isLoggedIn && $isHtml)
+                ? $this->sanitizeHtmlForSharedCache($request, $output, $menuSlots)
+                : $output;
+
+            $compressedCacheContent = $this->useCompression ? gzencode($cacheHtml) : $cacheHtml;
+            $cacheToStore = $cache + [
                 'time' => time(),
-                'headers' => $this->filterCacheableHeaders(headers_list()),
-                'content' => $output = $this->useCompression ? gzencode($output) : $output,
-                'hash' => crc32($output),
+                'headers' => $this->filterCacheableHeaders($headers, true),
+                'content' => $compressedCacheContent,
+                'hash' => crc32($compressedCacheContent),
                 'counted' => $this->wasStatisticsTriggered,
-                'version' => static::STRUCTURE_VERSION
+                'version' => static::STRUCTURE_VERSION,
+                'isHtml' => $isHtml,
+                'menuSlots' => $menuSlots,
+                'requiresHydration' => $isLoggedIn && $isHtml,
             ];
 
             try {
-                $request = Application::get()->getRequest();
                 $filename = $this->getCacheFilename($request);
-                $cacheExists = file_exists($filename);
-                $file = new SplFileObject($filename, 'c');
-                try {
-                    // Acquire a shared lock for reading
-                    if ($file->flock(LOCK_SH)) {
-                        $existingCache = null;
-                        try {
-                            $existingCache = $cacheExists ? include $filename : null;
-                            if (($existingCache['version'] ?? null) !== static::STRUCTURE_VERSION) {
-                                $existingCache = null;
-                            }
-                        } catch (Throwable $e) {
-                            error_log("Failure while including the cache file\n" . $e);
-                        }
-
-                        // If the cache is still valid, we don't need to rewrite the file, but we update its modified date as a way to specify that it was revalidated
-                        if (($existingCache['hash'] ?? null) === $cache['hash']) {
-                            $file->flock(LOCK_UN);
-                            touch($filename);
-                        } elseif ($file->flock(LOCK_EX | LOCK_NB)) { // Upgrade to an exclusive lock for rewriting the cache
-                            $file->ftruncate(0);
-                            $file->fwrite('<?php return ' . var_export($cache, true) . ';');
-                            $file->fflush();
-                            $file->flock(LOCK_UN);
-                        }
-                    }
-                } finally {
-                    $file = null;
-                }
+                $this->writeCacheFile($filename, $cacheToStore);
             } catch (Exception $e) {
                 error_log("Failure when generating the cache\n" . $e);
             }
 
+            if ($isLoggedIn) {
+                $responseContent = ($this->useCompression && $this->clientAcceptsGzip())
+                    ? gzencode($responseHtml)
+                    : $responseHtml;
+                $responsePayload = $cacheToStore;
+                $responsePayload['content'] = $responseContent;
+                $responsePayload['etag'] = $this->computeResponseEtag($responseHtml, $cacheToStore['hash'], true);
+                return $this->sendHeaders($request, $responsePayload, null, false, false) ? '' : $responsePayload['content'];
+            }
+
             // It's not needed to trigger the statistics at this point
-            return $this->sendHeaders($request, $cache, null, false, false) ? '' : $cache['content'];
+            return $this->sendHeaders($request, $cacheToStore, null, false, false) ? '' : $cacheToStore['content'];
         });
+    }
+
+    /**
+     * Check whether the client accepts gzip encoding
+     */
+    private function clientAcceptsGzip(): bool
+    {
+        return (bool) preg_match('/\bgzip\b/i', $_SERVER['HTTP_ACCEPT_ENCODING'] ?? '');
+    }
+
+    /**
+     * Check whether a navigation menu contains items that vary by user session/roles
+     */
+    private function isUserDependentMenu(NavigationMenu $navigationMenu): bool
+    {
+        if ($navigationMenu->getAreaName() === 'user') {
+            return true;
+        }
+
+        return $this->menuAssignmentsHaveUserItems((array) ($navigationMenu->menuTree ?? []));
+    }
+
+    /**
+     * Recursively check menu item assignments for user-dependent types or template variables
+     */
+    private function menuAssignmentsHaveUserItems(array $assignments): bool
+    {
+        foreach ($assignments as $assignment) {
+            $item = method_exists($assignment, 'getMenuItem') ? $assignment->getMenuItem() : ($assignment->navigationMenuItem ?? null);
+            if ($item) {
+                if (in_array($item->getType(), self::USER_DEPENDENT_MENU_TYPES, true)) {
+                    return true;
+                }
+                $title = (string) ($item->getLocalizedTitle() ?: $item->getTitleLocaleKey());
+                if (str_contains($title, '{$loggedInUsername}') || str_contains($title, '{$unreadNotificationCount}') || str_contains($title, '{$currentUser')) {
+                    return true;
+                }
+            }
+            if (!empty($assignment->children) && $this->menuAssignmentsHaveUserItems((array) $assignment->children)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Wrap a rendered menu slot in internal HTML markers
+     */
+    private function wrapMenuSlot(int $slotIndex, string $html): string
+    {
+        return static::MENU_SLOT_START_PREFIX . $slotIndex . static::MENU_SLOT_TAG_SUFFIX
+            . $html
+            . static::MENU_SLOT_END_PREFIX . $slotIndex . static::MENU_SLOT_TAG_SUFFIX;
+    }
+
+    /**
+     * Strip internal menu slot markers from HTML output
+     */
+    private function stripMenuSlotMarkers(string $html): string
+    {
+        if (!str_contains($html, static::MENU_SLOT_START_PREFIX)) {
+            return $html;
+        }
+        return preg_replace('/<!--\/?fec:menu:\d+-->/', '', $html) ?? $html;
+    }
+
+    /**
+     * Check whether response output is HTML
+     *
+     * @param string[] $headers
+     */
+    private function isHtmlOutput(string $output, array $headers): bool
+    {
+        foreach ($headers as $header) {
+            if (stripos($header, 'content-type:') === 0) {
+                return stripos($header, 'text/html') !== false;
+            }
+        }
+        return stripos($output, '<!doctype html') !== false || stripos($output, '<html') !== false;
+    }
+
+    /**
+     * Check whether response headers include a redirect Location header
+     *
+     * @param string[] $headers
+     */
+    private function hasLocationHeader(array $headers): bool
+    {
+        foreach ($headers as $header) {
+            if (stripos($header, 'location:') === 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Check whether guest response headers redirect to the login page
+     *
+     * @param string[] $headers
+     */
+    private function hasLoginRedirect(array $headers): bool
+    {
+        foreach ($headers as $header) {
+            if (stripos($header, 'location:') === 0 && preg_match('#/login\b#i', $header)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Ensure a logged-in 200 OK page is genuinely public before writing to shared cache
+     */
+    private function isSafePublicResponse(Request $request): bool
+    {
+        $router = $request->getRouter();
+        if (!$router instanceof PKPPageRouter) {
+            return true;
+        }
+
+        $context = $request->getContext();
+        if ($context && (!$context->getEnabled() || $context->getData('restrictSiteAccess'))) {
+            return false;
+        }
+
+        $page = $request->getRequestedPage() ?: 'index';
+        $operation = $request->getRequestedOp();
+
+        if (!in_array($page, ['article', 'issue', 'preprint', 'preprints'], true)) {
+            return true;
+        }
+
+        $templateMgr = TemplateManager::getManager($request);
+        if ($page === 'article') {
+            $article = $templateMgr->getTemplateVars('article');
+            $publication = $templateMgr->getTemplateVars('publication');
+            $issue = $templateMgr->getTemplateVars('issue');
+            if (!$article instanceof Submission || (int) $article->getData('status') !== PKPSubmission::STATUS_PUBLISHED) {
+                return false;
+            }
+            if (!$publication instanceof Publication || (int) $publication->getData('status') !== PKPSubmission::STATUS_PUBLISHED) {
+                return false;
+            }
+            if (class_exists(Issue::class) && $issue instanceof Issue && !$issue->getPublished()) {
+                return false;
+            }
+            return true;
+        }
+
+        if ($page === 'issue') {
+            $issue = $templateMgr->getTemplateVars('issue');
+            if ($issue instanceof Issue && !$issue->getPublished()) {
+                return false;
+            }
+            if ($operation === 'view' && !$issue instanceof Issue) {
+                return false;
+            }
+            return true;
+        }
+
+        $preprint = $templateMgr->getTemplateVars('preprint');
+        if ($preprint instanceof Submission && (int) $preprint->getData('status') !== PKPSubmission::STATUS_PUBLISHED) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Strip user-specific session CSRF, menu contents, and manager edit links before writing shared cache
+     *
+     * @param array<int, array{area: string, id: string, ulClass: string, liClass: string, template: string}> $menuSlots
+     */
+    private function sanitizeHtmlForSharedCache(Request $request, string $html, array $menuSlots): string
+    {
+        $html = $this->replaceCsrfMetaToken($html, '');
+        foreach ($menuSlots as $index => $slot) {
+            $html = $this->replaceMenuSlotContent($html, $index, '', true);
+        }
+
+        // Remove manager-only inline edit links unless this is a role-scoped cache variant
+        if ($this->getCacheKeySuffix($request) === '') {
+            $html = preg_replace('/<a\b[^>]*\bclass=["\'][^"\']*\bcmp_edit_link\b[^"\']*["\'][^>]*>.*?<\/a>/is', '', $html) ?? $html;
+        }
+
+        return $html;
+    }
+
+    /**
+     * Replace the <meta name="csrf-token" ...> content attribute safely
+     */
+    private function replaceCsrfMetaToken(string $html, string $token): string
+    {
+        $escaped = htmlspecialchars($token, ENT_QUOTES, 'UTF-8');
+        return preg_replace_callback(
+            '/<meta\b[^>]*\bname=["\']csrf-token["\'][^>]*>/i',
+            static function (array $matches) use ($escaped): string {
+                $tag = $matches[0];
+                if (preg_match('/\bcontent=["\'][^"\']*["\']/i', $tag)) {
+                    return preg_replace_callback(
+                        '/\bcontent=(["\'])[^"\']*\1/i',
+                        static fn (array $m): string => 'content=' . $m[1] . $escaped . $m[1],
+                        $tag
+                    ) ?? $tag;
+                }
+                return $tag;
+            },
+            $html
+        ) ?? $html;
+    }
+
+    /**
+     * Replace a wrapped menu slot using exact marker offsets (no regex backtracking)
+     */
+    private function replaceMenuSlotContent(string $html, int $slotIndex, string $replacementHtml, bool $keepMarkers): string
+    {
+        $startTag = static::MENU_SLOT_START_PREFIX . $slotIndex . static::MENU_SLOT_TAG_SUFFIX;
+        $endTag = static::MENU_SLOT_END_PREFIX . $slotIndex . static::MENU_SLOT_TAG_SUFFIX;
+
+        $startPos = strpos($html, $startTag);
+        if ($startPos === false) {
+            return $html;
+        }
+        $endPos = strpos($html, $endTag, $startPos + strlen($startTag));
+        if ($endPos === false) {
+            return $html;
+        }
+
+        $replacement = $keepMarkers ? ($startTag . $replacementHtml . $endTag) : $replacementHtml;
+        return substr_replace($html, $replacement, $startPos, ($endPos + strlen($endTag)) - $startPos);
+    }
+
+    /**
+     * Hydrate cached HTML with the current session's CSRF token and navigation menus
+     *
+     * @param array{time: int, headers: string[], content: string, hash: int, counted: bool, version: int, isHtml?: bool, menuSlots?: array, requiresHydration?: bool} $cache
+     */
+    private function hydrateCacheForRequest(Request $request, array $cache, bool $isLoggedIn, ?string &$plainHtml = null): ?array
+    {
+        $html = $cache['content'];
+        if (substr($html, 0, 2) === static::GZIP_HEADER) {
+            $decoded = gzdecode($html);
+            if ($decoded === false) {
+                return null;
+            }
+            $html = $decoded;
+        }
+
+        try {
+            $sessionToken = $request->getSession()->token();
+            $html = $this->replaceCsrfMetaToken($html, $sessionToken);
+
+            $menuSlots = (array) ($cache['menuSlots'] ?? []);
+            if (!empty($menuSlots)) {
+                if (empty(PluginRegistry::getPlugins('themes'))) {
+                    PluginRegistry::loadCategory('themes', true);
+                }
+                $templateMgr = TemplateManager::getManager($request);
+                if ($isLoggedIn && !$templateMgr->getTemplateVars('loggedInUsername') && ($user = $request->getUser())) {
+                    $templateMgr->assign([
+                        'isUserLoggedIn' => true,
+                        'isUserLoggedInAs' => (bool) Validation::loggedInAs(),
+                        'currentUser' => $user,
+                        'loggedInUsername' => $user->getUsername(),
+                        'unreadNotificationCount' => Notification::getUnreadNotificationsCount($user->getId()),
+                    ]);
+                }
+                $keepMarkers = !$isLoggedIn;
+                foreach ($menuSlots as $index => $slot) {
+                    $params = [
+                        'name' => $slot['area'] ?: 'user',
+                        'id' => $slot['id'] ?? 'navigationUser',
+                        'ulClass' => $slot['ulClass'] ?? '',
+                        'liClass' => $slot['liClass'] ?? '',
+                    ];
+                    if (!empty($slot['template']) && $slot['template'] !== 'frontend/components/navigationMenu.tpl') {
+                        $params['path'] = $slot['template'];
+                    }
+                    $renderedMenu = (string) $templateMgr->smartyLoadNavigationMenuArea($params, $templateMgr);
+                    $html = $this->replaceMenuSlotContent($html, (int) $index, $renderedMenu, $keepMarkers);
+                }
+            }
+
+            if ($isLoggedIn) {
+                $html = $this->stripMenuSlotMarkers($html);
+            }
+        } catch (Throwable $e) {
+            error_log("Failure while hydrating cached page\n" . $e);
+            return null;
+        }
+
+        $plainHtml = $html;
+        $useGzip = $this->useCompression && $this->clientAcceptsGzip();
+        $etag = $this->computeResponseEtag($html, $cache['hash'], $isLoggedIn);
+        $content = $useGzip ? gzencode($html) : $html;
+
+        $hydrated = $cache;
+        $hydrated['content'] = $content;
+        $hydrated['etag'] = $etag;
+        return $hydrated;
+    }
+
+    /**
+     * Compute a response ETag incorporating auth state, personalization, and Accept-Encoding
+     */
+    private function computeResponseEtag(string $plainHtml, int|string $baseHash, bool $isLoggedIn): string
+    {
+        if (!$isLoggedIn) {
+            return (string) $baseHash;
+        }
+        $encodingVariant = $this->clientAcceptsGzip() ? 'gz' : 'plain';
+        $userId = (int) (Application::get()->getRequest()->getSessionGuard()->getUserId() ?? 0);
+        $loggedInAs = (int) (Validation::loggedInAs() ?? 0);
+        return sprintf('%u', crc32($plainHtml . '|' . $userId . '|' . $loggedInAs . '|' . $encodingVariant));
+    }
+
+    /**
+     * Upgrade a cache file initially warmed by a logged-in user into a zero-decode guest cache
+     */
+    private function upgradeHydratedGuestCache(string $filename, array $cache, string $plainHtml, int $originalMtime): void
+    {
+        try {
+            $storedContent = $this->useCompression ? gzencode($plainHtml) : $plainHtml;
+            $upgraded = $cache;
+            $upgraded['content'] = $storedContent;
+            $upgraded['hash'] = crc32($storedContent);
+            $upgraded['requiresHydration'] = false;
+            unset($upgraded['etag']);
+
+            $file = new SplFileObject($filename, 'c');
+            try {
+                if ($file->flock(LOCK_EX | LOCK_NB)) {
+                    $file->ftruncate(0);
+                    $file->fwrite('<?php return ' . var_export($upgraded, true) . ';');
+                    $file->fflush();
+                    $file->flock(LOCK_UN);
+                }
+            } finally {
+                $file = null;
+            }
+            @touch($filename, $originalMtime);
+        } catch (Throwable $e) {
+            // Non-fatal: cache file remains usable via hydration
+        }
+    }
+
+    /**
+     * Atomically write or refresh a cache file on disk
+     */
+    private function writeCacheFile(string $filename, array $cacheToStore): void
+    {
+        $cacheExists = file_exists($filename);
+        $file = new SplFileObject($filename, 'c');
+        try {
+            $existingHash = null;
+            $existingRequiresHydration = null;
+            if ($cacheExists && $file->flock(LOCK_SH)) {
+                try {
+                    $existingCache = include $filename;
+                    if (($existingCache['version'] ?? null) === static::STRUCTURE_VERSION) {
+                        $existingHash = $existingCache['hash'] ?? null;
+                        $existingRequiresHydration = $existingCache['requiresHydration'] ?? false;
+                    }
+                } catch (Throwable $e) {
+                    error_log("Failure while including the cache file\n" . $e);
+                } finally {
+                    $file->flock(LOCK_UN);
+                }
+            }
+
+            // If the cache is still valid and guest-ready, only touch mtime to revalidate
+            if ($existingHash === $cacheToStore['hash'] && $existingRequiresHydration === ($cacheToStore['requiresHydration'] ?? false)) {
+                touch($filename);
+            } elseif ($file->flock(LOCK_EX | LOCK_NB)) {
+                $file->ftruncate(0);
+                $file->fwrite('<?php return ' . var_export($cacheToStore, true) . ';');
+                $file->fflush();
+                $file->flock(LOCK_UN);
+            }
+        } finally {
+            $file = null;
+        }
     }
 
     /**

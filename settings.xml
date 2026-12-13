@@ -45,4 +45,8 @@
 		<name>cacheCustomPages</name>
 		<value>true</value>
 	</setting>
+	<setting type="bool">
+		<name>cacheLoggedInUsers</name>
+		<value>true</value>
+	</setting>
 </plugin_settings>

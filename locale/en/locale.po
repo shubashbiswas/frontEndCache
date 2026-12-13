@@ -38,6 +38,9 @@ msgstr "Cache CSS: When enabled the plugin will cache dynamic CSS content"
 msgid "plugins.generic.frontEndCache.cacheCustomPages"
 msgstr "Cache custom pages: Automatically cache Navigation Menu custom pages and Static Pages"
 
+msgid "plugins.generic.frontEndCache.cacheLoggedInUsers"
+msgstr "Cache for logged-in users: Serve cached pages after login while keeping user menus, notifications, and CSRF tokens dynamic"
+
 msgid "plugins.generic.frontEndCache.timeToLiveInSeconds"
 msgstr "Time to live of each cached page in seconds: After the time is over, the cached page will be invalidated and regenerated"
 

@@ -149,6 +149,10 @@
 		background: #f1f5f9;
 	}
 
+	#frontEndCacheSettings .fec-toggle-grid .checkbox_and_radiobutton > li:nth-child(odd):last-child {
+		grid-column: 1 / -1;
+	}
+
 	#frontEndCacheSettings .fec-toggle-grid .checkbox_and_radiobutton label {
 		display: flex;
 		align-items: flex-start;
@@ -566,6 +570,7 @@
 					{fbvElement type="checkbox" id="useCompression" checked=$useCompression label="plugins.generic.frontEndCache.useCompression" translate="true"}
 					{fbvElement type="checkbox" id="useStatistics" checked=$useStatistics label="plugins.generic.frontEndCache.useStatistics" translate="true"}
 					{fbvElement type="checkbox" id="cacheCss" checked=$cacheCss label="plugins.generic.frontEndCache.cacheCss" translate="true"}
+					{fbvElement type="checkbox" id="cacheLoggedInUsers" checked=$cacheLoggedInUsers label="plugins.generic.frontEndCache.cacheLoggedInUsers" translate="true"}
 				{/fbvFormSection}
 			</div>
 			<div class="fec-ttl-row">

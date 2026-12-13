@@ -58,6 +58,8 @@ class SettingsForm extends Form
         $this->setData('cacheCss', (bool) $this->plugin->getSetting($contextId, 'cacheCss'));
         $cacheCustomPages = $this->plugin->getSetting($contextId, 'cacheCustomPages');
         $this->setData('cacheCustomPages', $cacheCustomPages === null ? true : (bool) $cacheCustomPages);
+        $cacheLoggedInUsers = $this->plugin->getSetting($contextId, 'cacheLoggedInUsers');
+        $this->setData('cacheLoggedInUsers', $cacheLoggedInUsers === null ? true : (bool) $cacheLoggedInUsers);
         $this->setData('timeToLiveInSeconds', (int) $this->plugin->getSetting($contextId, 'timeToLiveInSeconds'));
 
         $cacheableSetting = $this->plugin->getSetting($contextId, 'cacheablePages');
@@ -77,7 +79,7 @@ class SettingsForm extends Form
      */
     public function readInputData(): void
     {
-        $vars = ['timeToLiveInSeconds', 'useCacheHeader', 'useCompression', 'useStatistics', 'cacheCss', 'cacheCustomPages', 'clearContexts'];
+        $vars = ['timeToLiveInSeconds', 'useCacheHeader', 'useCompression', 'useStatistics', 'cacheCss', 'cacheCustomPages', 'cacheLoggedInUsers', 'clearContexts'];
         $request = Application::get()->getRequest();
         $keywords = (array) $request->getUserVar('keywords');
         $locale = Locale::getLocale();
@@ -184,6 +186,7 @@ class SettingsForm extends Form
         $this->plugin->updateSetting($contextId, 'useStatistics', (bool) $this->getData('useStatistics'), 'bool');
         $this->plugin->updateSetting($contextId, 'cacheCss', (bool) $this->getData('cacheCss'), 'bool');
         $this->plugin->updateSetting($contextId, 'cacheCustomPages', (bool) $this->getData('cacheCustomPages'), 'bool');
+        $this->plugin->updateSetting($contextId, 'cacheLoggedInUsers', (bool) $this->getData('cacheLoggedInUsers'), 'bool');
         $this->plugin->updateSetting($contextId, 'cacheablePages', json_encode(array_values((array) $cacheablePages)));
         $this->plugin->updateSetting($contextId, 'nonCacheableOperations', json_encode(array_values((array) $nonCacheableOps)));
 
