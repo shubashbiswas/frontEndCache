@@ -35,8 +35,14 @@ msgstr "Use statistics: When enabled the plugin will attempt to feed the applica
 msgid "plugins.generic.frontEndCache.cacheCss"
 msgstr "Cache CSS: When enabled the plugin will cache dynamic CSS content"
 
+msgid "plugins.generic.frontEndCache.cacheCustomPages"
+msgstr "Cache custom pages: Automatically cache Navigation Menu custom pages and Static Pages"
+
 msgid "plugins.generic.frontEndCache.timeToLiveInSeconds"
 msgstr "Time to live of each cached page in seconds: After the time is over, the cached page will be invalidated and regenerated"
+
+msgid "plugins.generic.frontEndCache.timeToLiveInSeconds.invalid"
+msgstr "Time to live must be a non-negative integer."
 
 msgid "plugins.generic.frontEndCache.cacheablePages"
 msgstr "List of prefixes to instruct the plugin which pages should be cacheable"
@@ -49,3 +55,67 @@ msgstr "Select the contexts for which you would like the cache to be cleared"
 
 msgid "plugins.generic.frontEndCache.sharedContent"
 msgstr "Shared pages"
+
+msgid "plugins.generic.frontEndCache.clearCache"
+msgstr "Clear Cache"
+
+msgid "plugins.generic.frontEndCache.confirmClearCache"
+msgstr "Are you sure you want to clear all front end cached files?"
+
+msgid "plugins.generic.frontEndCache.cacheCleared"
+msgstr "Front end cache has been cleared successfully."
+
+msgid "plugins.generic.frontEndCache.statusTitle"
+msgstr "Cache Storage Status"
+
+msgid "plugins.generic.frontEndCache.cachedFiles"
+msgstr "cached file(s)"
+
+msgid "plugins.generic.frontEndCache.storageSize"
+msgstr "Storage Used"
+
+msgid "plugins.generic.frontEndCache.ttlSummary"
+msgstr "Cache Lifetime"
+
+msgid "plugins.generic.frontEndCache.ttlPresets"
+msgstr "Quick presets:"
+
+msgid "plugins.generic.frontEndCache.routingRules"
+msgstr "Page & Operation Rules"
+
+msgid "plugins.generic.frontEndCache.secondsUnit"
+msgstr "seconds"
+
+msgid "plugins.generic.frontEndCache.rulesPresetHelp"
+msgstr "Choose a caching profile below, or customize individual pages and operations."
+
+msgid "plugins.generic.frontEndCache.preset.recommended"
+msgstr "Recommended (Balanced)"
+
+msgid "plugins.generic.frontEndCache.preset.recommendedDesc"
+msgstr "Caches journal, issue, and article pages; keeps file downloads live."
+
+msgid "plugins.generic.frontEndCache.preset.aggressive"
+msgstr "Maximum Speed"
+
+msgid "plugins.generic.frontEndCache.preset.aggressiveDesc"
+msgstr "Caches pages plus PDF/galley downloads (best for open-access journals)."
+
+msgid "plugins.generic.frontEndCache.preset.reading"
+msgstr "Articles & Issues Only"
+
+msgid "plugins.generic.frontEndCache.preset.readingDesc"
+msgstr "Focuses on homepage, announcements, issues, and articles; excludes downloads."
+
+msgid "plugins.generic.frontEndCache.preset.static"
+msgstr "Static Pages Only"
+
+msgid "plugins.generic.frontEndCache.preset.staticDesc"
+msgstr "Caches homepage, about, info, and sitemap; keeps articles and issues live."
+
+msgid "plugins.generic.frontEndCache.preset.custom"
+msgstr "Custom"
+
+msgid "plugins.generic.frontEndCache.customizeRules"
+msgstr "Advanced: Customize individual pages & operations"
+

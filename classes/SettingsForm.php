@@ -21,6 +21,7 @@ use PKP\core\Core;
 use PKP\facades\Locale;
 use PKP\form\Form;
 use PKP\form\validation\FormValidatorCSRF;
+use PKP\form\validation\FormValidatorCustom;
 use PKP\form\validation\FormValidatorPost;
 
 class SettingsForm extends Form
@@ -34,6 +35,13 @@ class SettingsForm extends Form
         $this->plugin = $plugin;
         $this->addCheck(new FormValidatorPost($this));
         $this->addCheck(new FormValidatorCSRF($this));
+        $this->addCheck(new FormValidatorCustom(
+            $this,
+            'timeToLiveInSeconds',
+            'required',
+            'plugins.generic.frontEndCache.timeToLiveInSeconds.invalid',
+            static fn (mixed $value): bool => filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0]]) !== false
+        ));
     }
 
     /**
@@ -42,25 +50,25 @@ class SettingsForm extends Form
     public function initData(): void
     {
         $contextId = $this->plugin->getCurrentContextId();
+        $locale = Locale::getLocale();
 
         $this->setData('useCacheHeader', (bool) $this->plugin->getSetting($contextId, 'useCacheHeader'));
         $this->setData('useCompression', (bool) $this->plugin->getSetting($contextId, 'useCompression'));
         $this->setData('useStatistics', (bool) $this->plugin->getSetting($contextId, 'useStatistics'));
         $this->setData('cacheCss', (bool) $this->plugin->getSetting($contextId, 'cacheCss'));
+        $cacheCustomPages = $this->plugin->getSetting($contextId, 'cacheCustomPages');
+        $this->setData('cacheCustomPages', $cacheCustomPages === null ? true : (bool) $cacheCustomPages);
         $this->setData('timeToLiveInSeconds', (int) $this->plugin->getSetting($contextId, 'timeToLiveInSeconds'));
-        $this->setData('cacheablePages', [Locale::getLocale() => json_decode($this->plugin->getSetting($contextId, 'cacheablePages')) ?: []]);
-        $this->setData('nonCacheableOperations', [Locale::getLocale() => json_decode($this->plugin->getSetting($contextId, 'nonCacheableOperations')) ?: []]);
 
-        foreach (Application::getContextDAO()->getAll(false)->toIterator() as $context) {
-            $contexts[$context->getId()] = $context->getLocalizedName();
-        }
+        $cacheableSetting = $this->plugin->getSetting($contextId, 'cacheablePages');
+        $cacheablePages = is_string($cacheableSetting) ? (json_decode($cacheableSetting, true) ?: []) : (array) $cacheableSetting;
+        $this->setData('cacheablePages', [$locale => $cacheablePages]);
 
-        // Include site context
-        if (count($contexts) > 1) {
-            $contexts = ['' => __('plugins.generic.frontEndCache.sharedContent')] + $contexts;
-        }
+        $nonCacheableSetting = $this->plugin->getSetting($contextId, 'nonCacheableOperations');
+        $nonCacheableOps = is_string($nonCacheableSetting) ? (json_decode($nonCacheableSetting, true) ?: []) : (array) $nonCacheableSetting;
+        $this->setData('nonCacheableOperations', [$locale => $nonCacheableOps]);
 
-        $this->setData('clearContexts', $contexts);
+        $this->setData('clearContexts', []);
         parent::initData();
     }
 
@@ -69,12 +77,72 @@ class SettingsForm extends Form
      */
     public function readInputData(): void
     {
-        $vars = ['timeToLiveInSeconds', 'useCacheHeader', 'useCompression', 'useStatistics', 'cacheCss', 'clearContexts'];
+        $vars = ['timeToLiveInSeconds', 'useCacheHeader', 'useCompression', 'useStatistics', 'cacheCss', 'cacheCustomPages', 'clearContexts'];
         $request = Application::get()->getRequest();
-        $this->setData('cacheablePages', $request->getUserVar('keywords')['cacheablePages'] ?: []);
-        $this->setData('nonCacheableOperations', $request->getUserVar('keywords')['nonCacheableOperations'] ?: []);
+        $keywords = (array) $request->getUserVar('keywords');
+        $locale = Locale::getLocale();
+
+        $cacheablePages = $keywords['cacheablePages'] ?? ($keywords["{$locale}-cacheablePages"] ?? []);
+        $nonCacheableOps = $keywords['nonCacheableOperations'] ?? ($keywords["{$locale}-nonCacheableOperations"] ?? []);
+
+        $this->setData('cacheablePages', [$locale => (array) $cacheablePages]);
+        $this->setData('nonCacheableOperations', [$locale => (array) $nonCacheableOps]);
+
         $this->readUserVars($vars);
         parent::readInputData();
+    }
+
+    /**
+     * Collect cached file count and size for a directory
+     *
+     * @return array{count: int, sizeMB: float}
+     */
+    private function getDirectoryCacheStats(string $dir, bool $recursive = false): array
+    {
+        $count = 0;
+        $bytes = 0;
+        if (is_dir($dir)) {
+            try {
+                $iterator = $recursive
+                    ? new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS))
+                    : new \FilesystemIterator($dir, \FilesystemIterator::SKIP_DOTS);
+                foreach ($iterator as $file) {
+                    if ($file->isFile() && $file->getExtension() === 'php') {
+                        $count++;
+                        $bytes += $file->getSize();
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Ignore if directory unreadable
+            }
+        }
+        return [
+            'count' => $count,
+            'sizeMB' => round($bytes / 1024 / 1024, 2),
+        ];
+    }
+
+    /**
+     * Build checkbox options for clearing caches per context
+     *
+     * @return array<int|string, string>
+     */
+    private function getClearContextOptions(string $baseDir): array
+    {
+        $contexts = [];
+        $cachedLabel = __('plugins.generic.frontEndCache.cachedFiles');
+        foreach (Application::getContextDAO()->getAll(false)->toIterator() as $context) {
+            $stats = $this->getDirectoryCacheStats("{$baseDir}/{$context->getId()}");
+            $contexts[$context->getId()] = "{$context->getLocalizedName()} ({$stats['count']} {$cachedLabel}, {$stats['sizeMB']} MB)";
+        }
+
+        if (count($contexts) > 1) {
+            $sharedStats = $this->getDirectoryCacheStats($baseDir);
+            $sharedLabel = __('plugins.generic.frontEndCache.sharedContent');
+            $contexts = ['' => "{$sharedLabel} ({$sharedStats['count']} {$cachedLabel}, {$sharedStats['sizeMB']} MB)"] + $contexts;
+        }
+
+        return $contexts;
     }
 
     /**
@@ -82,8 +150,17 @@ class SettingsForm extends Form
      */
     public function fetch($request, $template = null, $display = false): string
     {
+        $baseDir = Core::getBaseDir() . '/cache/frontEndCache';
+        $totalStats = $this->getDirectoryCacheStats($baseDir, true);
+
         $templateManager = TemplateManager::getManager($request);
-        $templateManager->assign('pluginName', $this->plugin->getName());
+        $templateManager->assign([
+            'pluginName' => $this->plugin->getName(),
+            'cacheFileCount' => $totalStats['count'],
+            'cacheTotalSizeMB' => $totalStats['sizeMB'],
+            'clearContextsOptions' => $this->getClearContextOptions($baseDir),
+            'selectedClearContexts' => (array) $this->getData('clearContexts'),
+        ]);
         return parent::fetch($request, $template, $display);
     }
 
@@ -93,13 +170,22 @@ class SettingsForm extends Form
     public function execute(...$functionArgs)
     {
         $contextId = $this->plugin->getCurrentContextId();
+        $locale = Locale::getLocale();
+
+        $cacheableData = $this->getData('cacheablePages');
+        $cacheablePages = is_array($cacheableData) && isset($cacheableData[$locale]) ? $cacheableData[$locale] : (array) $cacheableData;
+
+        $nonCacheableData = $this->getData('nonCacheableOperations');
+        $nonCacheableOps = is_array($nonCacheableData) && isset($nonCacheableData[$locale]) ? $nonCacheableData[$locale] : (array) $nonCacheableData;
+
         $this->plugin->updateSetting($contextId, 'timeToLiveInSeconds', (int) $this->getData('timeToLiveInSeconds'));
         $this->plugin->updateSetting($contextId, 'useCacheHeader', (bool) $this->getData('useCacheHeader'), 'bool');
         $this->plugin->updateSetting($contextId, 'useCompression', (bool) $this->getData('useCompression'), 'bool');
         $this->plugin->updateSetting($contextId, 'useStatistics', (bool) $this->getData('useStatistics'), 'bool');
         $this->plugin->updateSetting($contextId, 'cacheCss', (bool) $this->getData('cacheCss'), 'bool');
-        $this->plugin->updateSetting($contextId, 'cacheablePages', json_encode($this->getData('cacheablePages')));
-        $this->plugin->updateSetting($contextId, 'nonCacheableOperations', json_encode($this->getData('nonCacheableOperations')));
+        $this->plugin->updateSetting($contextId, 'cacheCustomPages', (bool) $this->getData('cacheCustomPages'), 'bool');
+        $this->plugin->updateSetting($contextId, 'cacheablePages', json_encode(array_values((array) $cacheablePages)));
+        $this->plugin->updateSetting($contextId, 'nonCacheableOperations', json_encode(array_values((array) $nonCacheableOps)));
 
         $notificationMgr = new NotificationManager();
         $notificationMgr->createTrivialNotification(
@@ -109,12 +195,8 @@ class SettingsForm extends Form
         );
 
         $clearContexts = (array) $this->getData('clearContexts');
-        foreach ($clearContexts as $contextId) {
-            $contextId = (int) $contextId;
-            $basePath = Core::getBaseDir() . '/cache/frontEndCache' . ($contextId ? "/{$contextId}" : '');
-            foreach (glob("{$basePath}/*.php") as $file) {
-                @unlink ($file);
-            }
+        foreach ($clearContexts as $clearedContextId) {
+            $this->plugin->purgeCache((int) $clearedContextId);
         }
 
         return parent::execute(...$functionArgs);
