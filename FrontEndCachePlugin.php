@@ -492,25 +492,19 @@ class FrontEndCachePlugin extends GenericPlugin
         }
 
         $etag = (string) ($cache['etag'] ?? $cache['hash']);
-        if ($isLoggedIn && !$isCss) {
-            if (!headers_sent()) {
-                header('cache-control: private, no-cache, must-revalidate');
-                header("etag: {$etag}");
-            }
-        } else {
-            $expiry = $cacheDate->getTimestamp() + $this->timeToLiveInSeconds;
-            $timeToLiveInSeconds = max(0, $expiry - time());
-            // According to the COUNTER specs, if the same URL receives N views under 30 seconds, then it be counted as a single view
-            // In case the URL leads to an entry in the statistics, we setup the max-age to 30 seconds
-            // Then, if the user visits the same URL, it won't trigger a new request, and the user will be able to benefit from a longer cache
-            if ($cache['counted']) {
-                $timeToLiveInSeconds = min(static::COUNTER_DUPLICATED_CLICK_THRESHOLD, $timeToLiveInSeconds);
-            }
+        $expiry = $cacheDate->getTimestamp() + $this->timeToLiveInSeconds;
+        $timeToLiveInSeconds = max(0, $expiry - time());
+        $isPrivate = $isLoggedIn && !$isCss;
 
-            if (!headers_sent()) {
-                header("cache-control: public, max-age={$timeToLiveInSeconds}, must-revalidate");
-                header("etag: {$etag}");
-            }
+        // Cap counted pages for COUNTER deduplication and private logged-in responses so task badges stay fresh
+        if ($isPrivate || $cache['counted']) {
+            $timeToLiveInSeconds = min(static::COUNTER_DUPLICATED_CLICK_THRESHOLD, $timeToLiveInSeconds);
+        }
+
+        if (!headers_sent()) {
+            $scope = $isPrivate ? 'private' : 'public';
+            header("cache-control: {$scope}, max-age={$timeToLiveInSeconds}, must-revalidate");
+            header("etag: {$etag}");
         }
 
         $ifNoneMatch = trim((string) ($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''), "\"' ");
